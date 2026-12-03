@@ -12,7 +12,7 @@ from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.utils import simpleSplit
 from reportlab.pdfgen import canvas
 
-st.set_page_config(page_title="Workshop | Client Report", page_icon="🔧", layout="wide")
+st.set_page_config(page_title="Vehicle & Workshop Stock", page_icon="🏍️", layout="wide")
 st.markdown("""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap');
@@ -67,6 +67,313 @@ section[data-testid="stSidebar"] [data-baseweb="select"] * { color:#172a3a !impo
 @media screen { .print-table-wrap { display:none; } }
 </style>
 """, unsafe_allow_html=True)
+
+PAGE_OPTIONS = ["Sales Vehicle Stock", "Workshop Stock", "Workshop Service & Revenue"]
+page = st.sidebar.radio("Choose a dashboard", PAGE_OPTIONS, index=0)
+
+def read_inventory_excel(file):
+    """Read normal .xlsx files and legacy .xls uploads using the declared xlrd dependency."""
+    try:
+        sheet = pd.read_excel(file, header=None)
+    except Exception as first_error:
+        # Some exports are real .xlsx workbooks saved with an .xls suffix.
+        try:
+            if hasattr(file, "seek"):
+                file.seek(0)
+            sheet = pd.read_excel(file, header=None, engine="openpyxl")
+        except Exception:
+            raise first_error
+    markers = {"PART_NO", "TOTALSTOCK", "LOCATION NAME", "PRODUCT NAME", "INV DATE"}
+    header_row = None
+    for index, row in sheet.head(30).iterrows():
+        values = {str(value).strip().upper() for value in row if pd.notna(value)}
+        if len(values & markers) >= 2:
+            header_row = index
+            break
+    if header_row is None:
+        nonempty_counts = sheet.head(30).notna().sum(axis=1)
+        if nonempty_counts.empty or nonempty_counts.max() == 0:
+            return pd.DataFrame()
+        header_row = nonempty_counts.idxmax()
+    headers = [value if pd.notna(value) else None for value in sheet.loc[header_row].tolist()]
+    return sheet.iloc[header_row + 1:].set_axis(headers, axis=1).dropna(how="all")
+
+def stock_report_pdf(records, title, source_name, notes, metrics):
+    """Create a summary page followed by a paginated appendix containing every filtered row."""
+    buffer = BytesIO()
+    page_w, page_h = landscape(A4)
+    pdf = canvas.Canvas(buffer, pagesize=(page_w, page_h), pageCompression=1)
+    ink, teal = colors.HexColor("#173747"), colors.HexColor("#087e8b")
+    pale, rule = colors.HexColor("#e8f4f0"), colors.HexColor("#cfddd8")
+    margin = 34
+
+    def report_text(value):
+        if pd.isna(value):
+            return "—"
+        if isinstance(value, (pd.Timestamp,)):
+            return value.strftime("%d %b %Y")
+        if isinstance(value, float):
+            return f"{value:,.2f}".rstrip("0").rstrip(".")
+        return str(value).encode("cp1252", "replace").decode("cp1252")
+
+    def page_header(heading, subtitle):
+        pdf.setFillColor(ink)
+        pdf.rect(0, page_h - 58, page_w, 58, fill=1, stroke=0)
+        pdf.setFillColor(colors.white)
+        pdf.setFont("Helvetica-Bold", 16)
+        pdf.drawString(margin, page_h - 27, report_text(heading)[:100])
+        pdf.setFont("Helvetica", 8)
+        pdf.drawString(margin, page_h - 43, report_text(subtitle)[:150])
+
+    page_header(title, f"Source: {source_name}  |  {len(records):,} filtered rows")
+    pdf.setFillColor(teal)
+    pdf.setFont("Helvetica-Bold", 11)
+    pdf.drawString(margin, page_h - 87, "Dashboard summary")
+    card_gap = 12
+    card_w = (page_w - 2 * margin - card_gap * (len(metrics) - 1)) / max(1, len(metrics))
+    y = page_h - 150
+    for i, (label, value) in enumerate(metrics):
+        x = margin + i * (card_w + card_gap)
+        pdf.setFillColor(pale)
+        pdf.roundRect(x, y, card_w, 45, 7, fill=1, stroke=0)
+        pdf.setFillColor(ink)
+        pdf.setFont("Helvetica", 8)
+        pdf.drawString(x + 9, y + 28, report_text(label)[:38])
+        pdf.setFont("Helvetica-Bold", 13)
+        pdf.drawString(x + 9, y + 10, report_text(value)[:35])
+    pdf.setFillColor(ink)
+    pdf.setFont("Helvetica-Bold", 10)
+    pdf.drawString(margin, y - 24, "Reporting notes")
+    pdf.setFont("Helvetica", 8)
+    note_y = y - 40
+    for note in notes:
+        for line_text in simpleSplit(report_text(note), "Helvetica", 8, page_w - 2 * margin):
+            pdf.drawString(margin, note_y, line_text)
+            note_y -= 11
+    pdf.setFillColor(teal)
+    pdf.setFont("Helvetica-Bold", 10)
+    pdf.drawString(margin, note_y - 10, "Complete filtered data appendix")
+    pdf.setFillColor(ink)
+    pdf.setFont("Helvetica", 8)
+    pdf.drawString(margin, note_y - 25, f"{len(records):,} records | {len(records.columns)} source fields | All rows are included on the following pages.")
+    pdf.showPage()
+
+    # Five fields per group keep wide inventory exports readable in landscape print.
+    columns = list(records.columns)
+    group_size = 5
+    font_size, leading = 6.2, 7.5
+    for start in range(0, len(columns), group_size):
+        group = columns[start:start + group_size]
+        widths = [(page_w - 2 * margin) / len(group)] * len(group)
+        group_label = f"Fields {start + 1}-{start + len(group)} of {len(columns)}"
+
+        def appendix_header():
+            page_header(f"{title} | Complete Data Appendix", f"{group_label}  |  {len(records):,} rows  |  {source_name}")
+            top = page_h - 74
+            pdf.setFillColor(pale)
+            pdf.rect(margin, top - 19, page_w - 2 * margin, 20, fill=1, stroke=0)
+            pdf.setFillColor(ink)
+            pdf.setFont("Helvetica-Bold", font_size)
+            x = margin
+            for name, width in zip(group, widths):
+                for j, line_text in enumerate(simpleSplit(report_text(name), "Helvetica-Bold", font_size, width - 6)[:2]):
+                    pdf.drawString(x + 3, top - 8 - j * leading, line_text)
+                x += width
+            return top - 23
+
+        row_y = appendix_header()
+        for values in records[group].itertuples(index=False, name=None):
+            wrapped = [simpleSplit(report_text(v), "Helvetica", font_size, width - 6) or [""] for v, width in zip(values, widths)]
+            row_h = max(10, min(4, max(map(len, wrapped))) * leading + 2)
+            if row_y - row_h < 28:
+                pdf.showPage()
+                row_y = appendix_header()
+            x = margin
+            pdf.setFillColor(ink)
+            pdf.setFont("Helvetica", font_size)
+            for lines, width in zip(wrapped, widths):
+                for j, line_text in enumerate(lines[:4]):
+                    pdf.drawString(x + 3, row_y - 7 - j * leading, line_text)
+                x += width
+            pdf.setStrokeColor(rule)
+            pdf.setLineWidth(.25)
+            pdf.line(margin, row_y - row_h, page_w - margin, row_y - row_h)
+            row_y -= row_h
+        pdf.showPage()
+    pdf.save()
+    return buffer.getvalue()
+
+def remember_inventory_upload(kind):
+    upload = st.session_state.get(f"{kind}_upload_widget")
+    saved_key = f"{kind}_saved_upload"
+    if upload is None:
+        st.session_state.pop(saved_key, None)
+    else:
+        st.session_state[saved_key] = (upload.name, upload.getvalue())
+
+def show_inventory_page(kind, title, default_file):
+    default_path = Path(__file__).parent / "data" / default_file
+    upload = st.sidebar.file_uploader("Upload Excel file (.xls / .xlsx)", type=["xls", "xlsx"], key=f"{kind}_upload_widget", on_change=remember_inventory_upload, args=(kind,))
+    try:
+        if upload is not None:
+            raw_data = read_inventory_excel(upload)
+            source_name = upload.name
+        elif st.session_state.get(f"{kind}_saved_upload"):
+            source_name, file_bytes = st.session_state[f"{kind}_saved_upload"]
+            raw_data = read_inventory_excel(BytesIO(file_bytes))
+        elif default_path.exists():
+            raw_data = read_inventory_excel(default_path)
+            source_name = default_path.name
+        else:
+            st.info("Upload an Excel workbook from the sidebar to load this dashboard.")
+            st.stop()
+    except Exception as error:
+        st.error(f"Could not read the Excel file: {error}")
+        st.stop()
+
+    data = raw_data.copy()
+    data.columns = [str(col).strip() for col in data.columns]
+    data = data.dropna(how="all")
+    keep_columns = [i for i, col in enumerate(data.columns) if not str(col).startswith("Unnamed") and not data.iloc[:, i].isna().all()]
+    data = data.iloc[:, keep_columns]
+    unique_names = []
+    seen_names = {}
+    for col in data.columns:
+        count = seen_names.get(col, 0)
+        unique_names.append(col if count == 0 else f"{col}.{count + 1}")
+        seen_names[col] = count + 1
+    data.columns = unique_names
+    if not len(data.columns) or data.empty:
+        st.error("This workbook has no tabular rows to display.")
+        st.stop()
+
+    if kind == "vehicle":
+        location_col, model_col, days_col = "LOCATION NAME", "PRODUCT NAME", "DAYS"
+        if days_col in data.columns:
+            data[days_col] = pd.to_numeric(data[days_col], errors="coerce")
+        for col in [c for c in data.columns if "DATE" in c.upper()]:
+            data[col] = pd.to_datetime(data[col], errors="coerce", dayfirst=True)
+        title_text = "Sales Vehicle Stock"
+        st.markdown(f"<div class='hero'><span class='report-tag'>VEHICLE INVENTORY · {len(data):,} ROWS</span><div class='eyebrow'>Sales inventory</div><h1>Vehicle Stock Overview</h1><p>Current vehicle records · Source: {html.escape(source_name)}</p></div>", unsafe_allow_html=True)
+        filtered = data.copy()
+        if location_col in filtered:
+            options = sorted(filtered[location_col].dropna().astype(str).unique())
+            selected = st.sidebar.multiselect("Location", options, key="vehicle_locations")
+            if selected: filtered = filtered[filtered[location_col].astype(str).isin(selected)]
+        if model_col in filtered:
+            options = sorted(filtered[model_col].dropna().astype(str).unique())
+            selected = st.sidebar.multiselect("Vehicle model", options, key="vehicle_models")
+            if selected: filtered = filtered[filtered[model_col].astype(str).isin(selected)]
+        search = st.text_input("Search model, chassis, engine, supplier, or dealer", key="vehicle_search")
+        if search.strip():
+            searchable = [c for c in [model_col, "CHASSIS NO", "ENGINE NO", "SUPPLIER NAME", "DEALER NAME", "COLOUR NAME"] if c in filtered]
+            filtered = filtered[filtered[searchable].astype(str).apply(lambda col: col.str.contains(search.strip(), case=False, na=False)).any(axis=1)]
+        if filtered.empty: st.warning("No vehicles match the selected filters.")
+        avg_age = filtered[days_col].mean() if days_col in filtered and len(filtered) else 0
+        aged_count = int((filtered[days_col] >= 90).sum()) if days_col in filtered else 0
+        metrics = [("Vehicles", f"{len(filtered):,}"), ("Models", f"{filtered[model_col].nunique():,}" if model_col in filtered else "—"), ("Average days in stock", f"{avg_age:,.0f}" if pd.notna(avg_age) else "—"), ("90+ day records", f"{aged_count:,}")]
+        c1,c2,c3,c4 = st.columns(4)
+        for col,(label,value) in zip([c1,c2,c3,c4],metrics): col.metric(label,value)
+        chart_left, chart_right = st.columns(2)
+        with chart_left:
+            st.subheader("Vehicles by model")
+            if model_col in filtered:
+                counts = filtered[model_col].fillna("Unknown").value_counts().head(15).rename_axis("Model").reset_index(name="Vehicles")
+                fig = px.bar(counts, x="Vehicles", y="Model", orientation="h", color_discrete_sequence=["#087e8b"])
+                fig.update_layout(template="plotly_white", yaxis={"categoryorder":"total ascending"})
+                st.plotly_chart(fig, use_container_width=True)
+        with chart_right:
+            st.subheader("Stock age profile")
+            if days_col in filtered:
+                age_data = filtered[days_col].dropna()
+                if len(age_data):
+                    bins = pd.cut(age_data, [-float("inf"),30,60,90,180,float("inf")], labels=["0–30","31–60","61–90","91–180","180+"])
+                    counts = bins.value_counts(sort=False).rename_axis("Days in stock").reset_index(name="Vehicles")
+                    fig = px.bar(counts, x="Days in stock", y="Vehicles", color_discrete_sequence=["#26a68c"])
+                    fig.update_layout(template="plotly_white")
+                    st.plotly_chart(fig, use_container_width=True)
+        notes = ["Vehicle count is the number of non-empty workbook records after filters.", "The 90+ day measure uses the workbook's DAYS field as supplied."]
+        pdf_metrics = metrics
+        table = filtered
+    else:
+        stock_col, rate_col, class_col = "TOTALSTOCK", "MRP_RATE", "CLASS_NAME"
+        for col in [stock_col, rate_col, "MAIN BRANCH_STOCK", "TRIUMPH_STOCK", "CBP_RATE", "NDP_RATE"]:
+            if col in data: data[col] = pd.to_numeric(data[col], errors="coerce").fillna(0)
+        if stock_col not in data.columns: st.error("This dataset needs a TOTALSTOCK column for stock analysis."); st.stop()
+        if rate_col in data: data["Estimated MRP Stock Value"] = data[stock_col] * data[rate_col]
+        title_text = "Workshop Stock"
+        st.markdown(f"<div class='hero'><span class='report-tag'>PARTS INVENTORY · {len(data):,} ROWS</span><div class='eyebrow'>Workshop inventory</div><h1>Workshop Stock Overview</h1><p>Parts, branches, and stock value · Source: {html.escape(source_name)}</p></div>", unsafe_allow_html=True)
+        filtered = data.copy()
+        if class_col in filtered:
+            options = sorted(filtered[class_col].dropna().astype(str).unique())
+            selected = st.sidebar.multiselect("Part category", options, key="workshop_classes")
+            if selected: filtered = filtered[filtered[class_col].astype(str).isin(selected)]
+        status = st.sidebar.selectbox("Stock status", ["All parts", "Positive stock", "Zero stock", "Negative stock"], key="workshop_status")
+        if status == "Positive stock": filtered = filtered[filtered[stock_col] > 0]
+        elif status == "Zero stock": filtered = filtered[filtered[stock_col] == 0]
+        elif status == "Negative stock": filtered = filtered[filtered[stock_col] < 0]
+        search = st.text_input("Search part number or part name", key="workshop_stock_search")
+        if search.strip():
+            searchable = [c for c in ["PART_NO", "PART_NAME", class_col] if c in filtered]
+            filtered = filtered[filtered[searchable].astype(str).apply(lambda col: col.str.contains(search.strip(), case=False, na=False)).any(axis=1)]
+        units = filtered[stock_col].sum()
+        negative = int((filtered[stock_col] < 0).sum())
+        value = filtered["Estimated MRP Stock Value"].sum() if "Estimated MRP Stock Value" in filtered else 0
+        metrics = [("Part records", f"{len(filtered):,}"), ("Units on hand", f"{units:,.0f}"), ("Negative stock items", f"{negative:,}"), ("Estimated MRP value", f"₹{value:,.0f}")]
+        c1,c2,c3,c4 = st.columns(4)
+        for col,(label,value_text) in zip([c1,c2,c3,c4],metrics): col.metric(label,value_text)
+        chart_left, chart_right = st.columns(2)
+        with chart_left:
+            st.subheader("Units by category")
+            if class_col in filtered:
+                grouped = filtered.groupby(class_col, dropna=False)[stock_col].sum().sort_values(ascending=False).head(15).rename_axis("Category").reset_index(name="Units")
+                fig = px.bar(grouped, x="Units", y="Category", orientation="h", color_discrete_sequence=["#087e8b"])
+                fig.update_layout(template="plotly_white", yaxis={"categoryorder":"total ascending"})
+                st.plotly_chart(fig, use_container_width=True)
+        with chart_right:
+            st.subheader("Branch stock comparison")
+            branch_cols = [c for c in ["MAIN BRANCH_STOCK", "TRIUMPH_STOCK"] if c in filtered]
+            if branch_cols:
+                branch_data = pd.DataFrame({"Branch": branch_cols, "Units": [filtered[c].sum() for c in branch_cols]})
+                fig = px.bar(branch_data, x="Branch", y="Units", color="Branch", color_discrete_sequence=["#087e8b", "#26a68c"])
+                fig.update_layout(template="plotly_white", showlegend=False)
+                st.plotly_chart(fig, use_container_width=True)
+            else:
+                st.info("No branch quantity columns found.")
+        st.subheader("Highest estimated stock value")
+        if "Estimated MRP Stock Value" in filtered:
+            label_col = "PART_NAME" if "PART_NAME" in filtered else filtered.columns[0]
+            top = filtered.nlargest(15, "Estimated MRP Stock Value")[[label_col,"Estimated MRP Stock Value"]]
+            fig = px.bar(top, x="Estimated MRP Stock Value", y=label_col, orientation="h", color_discrete_sequence=["#cd8e42"])
+            fig.update_layout(template="plotly_white", yaxis={"categoryorder":"total ascending"}, xaxis_title="Estimated value (₹)")
+            st.plotly_chart(fig, use_container_width=True)
+        notes = ["Estimated MRP value is calculated as TOTALSTOCK × MRP_RATE for each part.", "Negative inventory remains in the calculation and is shown separately.", "Figures are workbook-based estimates and do not replace an accounting valuation."]
+        pdf_metrics = [("Part records", f"{len(filtered):,}"), ("Units on hand", f"{units:,.0f}"), ("Negative stock", f"{negative:,}"), ("Estimated MRP value", f"INR {value:,.0f}")]
+        table = filtered
+
+    st.markdown("### Inventory records")
+    st.caption(f"Showing {len(table):,} filtered rows from {source_name}.")
+    st.dataframe(table, use_container_width=True, hide_index=True)
+    st.download_button("Download filtered data as CSV", table.to_csv(index=False).encode("utf-8"), file_name=f"{kind}_stock_filtered.csv", mime="text/csv")
+    signature = hashlib.sha256(pd.util.hash_pandas_object(table, index=True).values.tobytes()).hexdigest()
+    pdf_key, signature_key = f"{kind}_stock_pdf", f"{kind}_stock_pdf_signature"
+    if st.session_state.get(signature_key) != signature:
+        st.session_state.pop(pdf_key, None)
+        st.session_state[signature_key] = signature
+    if st.button("Generate print-ready PDF", type="primary", key=f"{kind}_make_pdf"):
+        with st.spinner("Building the summary and complete data appendix…"):
+            st.session_state[pdf_key] = stock_report_pdf(table, title_text, source_name, notes, pdf_metrics)
+    if st.session_state.get(pdf_key):
+        st.download_button("Download print-ready PDF", st.session_state[pdf_key], file_name=f"{kind}_stock_report.pdf", mime="application/pdf", key=f"{kind}_download_pdf")
+    else:
+        st.caption("The PDF contains the summary and every filtered row and source field.")
+
+if page == "Sales Vehicle Stock":
+    show_inventory_page("vehicle", "Sales Vehicle Stock", "sales_vehicle_stock.xlsx")
+    st.stop()
+elif page == "Workshop Stock":
+    show_inventory_page("workshop", "Workshop Stock", "workshop_stock.xlsx")
+    st.stop()
 
 @st.cache_data
 def load_excel(file):
