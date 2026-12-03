@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # Vehicle & Workshop Inventory Dashboard
 
 A Streamlit dashboard with separate pages for sales vehicle stock, workshop parts stock, and workshop service invoices. The two stock pages load the supplied workbooks by default and can be replaced with new `.xls` or `.xlsx` uploads.
@@ -57,4 +56,3 @@ Open the local URL printed by Streamlit (usually http://localhost:8501).
 
 ## Excel files and privacy
 The app can load workbook files included in its `data/` folder by default, and the sidebar uploader lets you provide updated workbooks. Do not commit confidential customer or business data to a public repository. The app supports `.xls` through `xlrd`; saving workbooks as `.xlsx` is recommended.
->>>>>>> f01a83d7044eb9dec21efeac27a1d7d14be1134e
